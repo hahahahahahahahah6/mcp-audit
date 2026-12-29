@@ -7,6 +7,8 @@ releases before using these for compliance reporting.
 
 from __future__ import annotations
 
+import re
+
 CVE_DB = [
     {
         "id": "CVE-2025-49596",
@@ -158,18 +160,14 @@ def get_cve(cve_id: str):
 
 
 def _version_tuple(version: str):
-    """Convert a version string to a comparable tuple of ints.
-
-    Non-numeric parts are dropped, so "1.10.3a" -> (1, 10, 3).
-    """
-    parts = []
-    for chunk in str(version).split("."):
-        digits = "".join(c for c in chunk if c.isdigit())
-        if digits:
-            parts.append(int(digits))
-        else:
-            parts.append(0)
-    return tuple(parts)
+    """Parse numeric release components and an optional prerelease suffix."""
+    value = str(version).strip().lstrip("vV")
+    match = re.match(r"^(\d+(?:\.\d+)*)(.*)$", value)
+    if not match:
+        raise ValueError("invalid version: %r" % version)
+    release = tuple(int(part) for part in match.group(1).split("."))
+    suffix = match.group(2).split("+", 1)[0]
+    return release, suffix
 
 
 def version_matches_affected(version: str, affected: str) -> bool:
@@ -177,11 +175,14 @@ def version_matches_affected(version: str, affected: str) -> bool:
     for op in ("<=", ">=", "==", "<", ">"):
         if affected.startswith(op):
             bound = affected[len(op):].strip()
-            v, b = _version_tuple(version), _version_tuple(bound)
+            (v, vs), (b, bs) = _version_tuple(version), _version_tuple(bound)
             # Pad shorter tuple so (1, 2) compares sanely with (1, 2, 1).
             width = max(len(v), len(b))
             v += (0,) * (width - len(v))
             b += (0,) * (width - len(b))
+            # Prereleases sort before the corresponding final release.
+            v = (v, (0, vs) if vs else (1, ""))
+            b = (b, (0, bs) if bs else (1, ""))
             if op == "<":
                 return v < b
             if op == "<=":
