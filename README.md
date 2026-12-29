@@ -73,23 +73,29 @@ mcp-audit fix --config ~/.claude.json
 mcp-audit fix --config ~/.claude.json --apply
 ```
 
-Exit codes: `0` clean, `1` findings, `2` errors — CI-ready.
+Exit codes: `0` clean, `1` findings, `2` errors or no servers found — CI-ready.
 
 ## What it checks
 
-1. **Dangerous stdio commands (`STDIO-SHELL`, high).** A stdio entry wrapping
-   execution in `bash -c` / `sh -c` / `cmd /c` is command injection by
-   design — this is the Langflow CVE-2026-105697 pattern (CVSS 9.9). Flags
-   the server and shows the exact invocation.
-2. **Unauthenticated SSE/HTTP endpoints (`UNAUTH-ENDPOINT`,
-   critical with `--probe`).** Endpoints with no `Authorization`/`X-API-Key`
-   header. `--probe` sends one unauthenticated GET to confirm the endpoint
-   actually answers — the CVE-2025-49596 shape.
-3. **Bind addresses (`BIND-ADDR`, high).** Servers bound to `0.0.0.0` or `::`
-   in URLs, `--host` flags, or env vars are reachable beyond localhost.
-4. **Known-CVE version checks (`KNOWN-CVE`, per-CVE severity).** Extracts
-   `package@version` from `npx`/`uvx` invocations and matches against the
-   bundled CVE table below.
+1. **Dangerous stdio commands (`STDIO-SHELL`, high).** Flags shell wrappers
+   including bash, sh, zsh, fish, cmd and PowerShell, and inline code passed
+   to Python, Node, Perl or Ruby. Command chaining is also checked.
+2. **Unauthenticated SSE/HTTP endpoints (`UNAUTH-ENDPOINT`, high; critical
+   with `--probe`).** Checks non-loopback endpoints without an authentication
+   header; `--probe` sends an unauthenticated GET to test reachability.
+3. **Plaintext HTTP (`PLAINTEXT-HTTP`, medium).** Flags non-loopback HTTP
+   endpoints even when authentication is configured; use HTTPS for credentials
+   and traffic. This rule is not automatically fixable.
+4. **Bind addresses (`BIND-ADDR`, high).** Checks public bind addresses such
+   as `0.0.0.0`, `::`, and `*` in URLs, bind flags and host-related environment
+   variables, including host-and-port forms.
+5. **Known-CVE version checks (`KNOWN-CVE`, per-CVE severity).** Extracts
+   versioned packages from invocations including npx, pipx and uvx, and matches
+   them against the bundled CVE table. Prereleases are considered in version
+   comparisons.
+
+URL userinfo is redacted from finding evidence. Nested server containers are
+scanned and can be included in fix plans.
 
 Every finding carries a rule id, CVE id, severity, the evidence, and the fix
 command — in both text and JSON output.
@@ -98,7 +104,7 @@ command — in both text and JSON output.
 
 `mcp-audit fix` defaults to a dry-run plan. With `--apply` it:
 
-- rewrites `0.0.0.0` → `127.0.0.1` in URLs, `--host` flags, and env values,
+- rewrites public bind addresses to `127.0.0.1` in URLs, bind flags, and host-related env values,
 - adds an `Authorization: Bearer ${MCP_TOKEN}` placeholder header to
   unauthenticated endpoints (you fill in a real token),
 - backs up the config to `<file>.bak-<timestamp>` before writing,
