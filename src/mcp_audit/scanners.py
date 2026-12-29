@@ -6,12 +6,16 @@ import json
 import os
 import re
 import socket
+import shutil
+import tempfile
+import ipaddress
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import __version__
 from .cve_db import affected_cves
 
 # ---------------------------------------------------------------- config I/O
@@ -50,6 +54,9 @@ class Finding:
     fix: str
     source_file: str = ""
 
+    def __post_init__(self):
+        self.evidence = re.sub(r"(https?://)[^\s/@]+@", r"\1[redacted]@", self.evidence, flags=re.I)
+
     def to_dict(self):
         return {
             "rule_id": self.rule_id,
@@ -87,7 +94,7 @@ def _servers_from_entry(name, entry, source_file=""):
     return srv
 
 
-_PKG_RE = re.compile(r"^([@a-zA-Z0-9_.\-/]+?)(?:@([0-9][0-9A-Za-z.\-]*))?$")
+_PKG_RE = re.compile(r"^([@a-zA-Z0-9_.\-/]+?)(?:@|==)(v?[0-9][0-9A-Za-z.\-]*)$")
 
 
 def _infer_package(srv):
@@ -99,6 +106,8 @@ def _infer_package(srv):
     tokens = [srv.command] + list(srv.args)
     for tok in tokens:
         tok = tok.strip()
+        if tok.startswith("--package="):
+            tok = tok.split("=", 1)[1]
         if tok.startswith("-"):
             continue
         m = _PKG_RE.match(tok)
@@ -107,7 +116,7 @@ def _infer_package(srv):
         name, ver = m.group(1), m.group(2)
         if "/" in name or name.startswith("@") or re.fullmatch(r"[a-zA-Z0-9_.\-]+", name):
             if ver:
-                return name, ver
+                return name, ver.lstrip("vV")
     return None
 
 
@@ -135,7 +144,7 @@ def _walk_mcp_servers(obj, source_file=""):
 def load_config(path):
     """Load one config file, return (servers, error_message)."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError) as exc:
         return [], "cannot read %s: %s" % (path, exc)
@@ -152,13 +161,12 @@ def discover_configs(explicit=None):
 
 # Shell-wrapper patterns that turn a stdio config into command injection.
 SHELL_PATTERNS = [
-    (re.compile(r"(^|\s)bash\s+-c(\s|$)", re.I), "bash -c"),
-    (re.compile(r"(^|\s)sh\s+-c(\s|$)", re.I), "sh -c"),
-    (re.compile(r"(^|\s)zsh\s+-c(\s|$)", re.I), "zsh -c"),
-    (re.compile(r"(^|\s)(cmd|powershell|pwsh)(\.exe)?\s+(/[cC]|-c|-Command)(\s|$)"), "cmd /c"),
+    (re.compile(r"(?:^|[\s/\\])(?:ba|z|fi)?sh(?:\.exe)?\s+-[a-z]*c[a-z]*(?:\s|$)", re.I), "shell -c"),
+    (re.compile(r"(?:^|[\s/\\])cmd(?:\.exe)?\s+/c(?:\s|$)", re.I), "cmd /c"),
+    (re.compile(r"(?:^|[\s/\\])(?:powershell|pwsh)(?:\.exe)?\s+-(?:command|c|encodedcommand|enc|e)(?:\s|$)", re.I), "PowerShell command"),
+    (re.compile(r"(?:^|[\s/\\])(?:python(?:[0-9.]+)?(?:\.exe)?\s+-c|node(?:\.exe)?\s+(?:-e|--eval)|(?:perl|ruby)(?:\.exe)?\s+-e)(?:\s|$)", re.I), "inline code"),
     (re.compile(r"&&|\|\||;\s*(curl|wget|rm|chmod|nc|ncat)\b", re.I), "command chaining"),
 ]
-
 
 def scan_dangerous_stdio(servers):
     """Flag stdio servers whose command/args wrap execution in a shell."""
@@ -195,7 +203,7 @@ def _probe_endpoint(url, timeout=4.0):
     reachable=True means the endpoint answered *without* any credentials —
     the unauthenticated-reachability signal this scanner is built to detect.
     """
-    req = urllib.request.Request(url, headers={"User-Agent": "mcp-audit/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "mcp-audit/" + __version__})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return True, resp.status, "HTTP %s" % resp.status
@@ -207,6 +215,26 @@ def _probe_endpoint(url, timeout=4.0):
         return False, 0, "unreachable: %s" % exc.reason
     except (socket.timeout, OSError) as exc:
         return False, 0, "unreachable: %s" % exc
+
+
+def _is_loopback(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def scan_plaintext_http(servers):
+    findings = []
+    for srv in servers:
+        parsed = urllib.parse.urlparse(srv.url)
+        if parsed.scheme.lower() == "http" and parsed.hostname and not _is_loopback(parsed.hostname):
+            findings.append(Finding("PLAINTEXT-HTTP", "", "medium", srv.name,
+                                    "server %r uses plaintext HTTP: %s" % (srv.name, srv.url),
+                                    "Use HTTPS to protect credentials and traffic.", srv.source_file))
+    return findings
 
 
 def scan_unauthenticated_endpoints(servers, timeout=4.0, probe=False):
@@ -231,7 +259,7 @@ def scan_unauthenticated_endpoints(servers, timeout=4.0, probe=False):
             if reachable:
                 evidence_bits.append("unauthenticated GET -> %s" % detail)
         else:
-            reachable = host not in ("", "127.0.0.1", "::1", "localhost")
+            reachable = bool(host) and not _is_loopback(host)
             evidence_bits.append("no auth header configured")
         if reachable and not has_auth:
             findings.append(
@@ -252,8 +280,14 @@ def scan_unauthenticated_endpoints(servers, timeout=4.0, probe=False):
 
 # ------------------------------------------------------ rule 3: bind address
 
-BIND_RE = re.compile(r"--?(?:bind|host|listen)(?:-address)?[= ]\s*([0-9a-zA-Z.:]+)")
-PUBLIC_HOSTS = {"0.0.0.0", "::"}
+BIND_RE = re.compile(r"--?(?:bind|host|listen)(?:-address)?(?:=|\s+)([^\s]+)", re.I)
+PUBLIC_HOSTS = {"0.0.0.0", "::", "*"}
+HOST_KEY_RE = re.compile(r"HOST|BIND|LISTEN|ADDRESS|INTERFACE", re.I)
+
+
+def _fix_public_host(value):
+    match = re.fullmatch(r"(0\.0\.0\.0|\[::\]|::|\*)(:\d+)?", str(value).strip())
+    return "127.0.0.1" + (match.group(2) or "") if match else None
 
 
 def scan_bind_address(servers):
@@ -267,10 +301,10 @@ def scan_bind_address(servers):
                 hits.append("url host %s" % host)
         invocation = " ".join([srv.command] + list(srv.args))
         for m in BIND_RE.finditer(invocation):
-            if m.group(1) in PUBLIC_HOSTS:
+            if _fix_public_host(m.group(1)):
                 hits.append("flag %s=%s" % (m.group(0), m.group(1)))
-        for value in srv.env.values():
-            if str(value).strip() in PUBLIC_HOSTS:
+        for key, value in srv.env.items():
+            if HOST_KEY_RE.search(str(key)) and _fix_public_host(value):
                 hits.append("env value %s" % value)
         for hit in hits:
             findings.append(
@@ -332,6 +366,7 @@ def run_all_scans(servers, probe=False, timeout=4.0):
     findings = []
     findings += scan_dangerous_stdio(servers)
     findings += scan_unauthenticated_endpoints(servers, timeout=timeout, probe=probe)
+    findings += scan_plaintext_http(servers)
     findings += scan_bind_address(servers)
     findings += scan_known_cves(servers)
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 5), f.server))
@@ -343,40 +378,38 @@ FIXABLE_RULES = {"BIND-ADDR", "UNAUTH-ENDPOINT"}
 
 
 def _apply_bind_fix(entry):
-    """Rewrite 0.0.0.0 / :: bindings to 127.0.0.1 in url, args, env."""
+    """Rewrite public bind addresses in URL, flags, and host-related env."""
     changed = False
-    if isinstance(entry.get("url"), str):
-        url = entry["url"]
-        new_url = re.sub(r"://(0\.0\.0\.0|::)(:|/)", r"://127.0.0.1\2", url)
-        if new_url != url:
-            entry["url"] = new_url
+    url = entry.get("url")
+    if isinstance(url, str):
+        fixed = re.sub(r"(://(?:[^/@]*@)?)(?:0\.0\.0\.0|\[::\]|\*)(?=[:/?#]|$)", r"\g<1>127.0.0.1", url)
+        if fixed != url:
+            entry["url"] = fixed
             changed = True
     args = entry.get("args")
     if isinstance(args, list):
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if isinstance(arg, str):
-                if re.fullmatch(r"--?(?:host|bind|listen)(?:-address)?", arg):
-                    nxt = args[i + 1] if i + 1 < len(args) else None
-                    if nxt in ("0.0.0.0", "::"):
-                        args[i + 1] = "127.0.0.1"
-                        changed = True
-                else:
-                    fixed = re.sub(
-                        r"^(--?(?:host|bind|listen)(?:-address)?)=(0\.0\.0\.0|::)$",
-                        r"\1=127.0.0.1",
-                        arg,
-                    )
-                    if fixed != arg:
-                        args[i] = fixed
-                        changed = True
-            i += 1
+        for i, arg in enumerate(args):
+            if not isinstance(arg, str):
+                continue
+            match = re.fullmatch(r"(--?(?:host|bind|listen)(?:-address)?)(?:=(.*))?", arg, re.I)
+            if not match:
+                continue
+            if match.group(2) is not None:
+                fixed = _fix_public_host(match.group(2))
+                if fixed:
+                    args[i] = match.group(1) + "=" + fixed
+                    changed = True
+            elif i + 1 < len(args):
+                fixed = _fix_public_host(args[i + 1])
+                if fixed:
+                    args[i + 1] = fixed
+                    changed = True
     env = entry.get("env")
     if isinstance(env, dict):
-        for k, v in env.items():
-            if str(v).strip() in PUBLIC_HOSTS:
-                env[k] = "127.0.0.1"
+        for key, value in env.items():
+            fixed = _fix_public_host(value) if HOST_KEY_RE.search(str(key)) else None
+            if fixed:
+                env[key] = fixed
                 changed = True
     return changed
 
@@ -393,67 +426,91 @@ def _apply_auth_fix(entry):
     return False
 
 
+def _containers(obj, path=()):
+    if not isinstance(obj, dict):
+        return
+    for key in ("mcpServers", "servers", "mcp_servers"):
+        if isinstance(obj.get(key), dict):
+            yield path + (key,), obj[key]
+    for key, value in obj.items():
+        if key not in ("mcpServers", "servers", "mcp_servers") and isinstance(value, dict):
+            yield from _containers(value, path + (key,))
+
+
+def _container_label(path):
+    return path[0] if len(path) == 1 else json.dumps(path, ensure_ascii=False)
+
+
 def plan_fixes(path, findings):
     """Build a fix plan for one config file. Returns (plan, missing_servers)."""
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         data = json.load(fh)
-    containers = []
-    for key in ("mcpServers", "servers", "mcp_servers"):
-        if key in data and isinstance(data[key], dict):
-            containers.append((key, data[key]))
-
-    plan = []
-    done = set()
+    containers = list(_containers(data))
+    plan, missing, done = [], [], set()
     for f in findings:
         if f.rule_id not in FIXABLE_RULES:
             continue
-        for ckey, container in containers:
-            if f.server in container and (f.server, f.rule_id) not in done:
-                plan.append(
-                    {
-                        "server": f.server,
-                        "rule_id": f.rule_id,
-                        "container": ckey,
-                        "action": (
-                            "bind 0.0.0.0 -> 127.0.0.1"
-                            if f.rule_id == "BIND-ADDR"
-                            else 'add Authorization: Bearer ${MCP_TOKEN} placeholder header'
-                        ),
-                    }
-                )
-                done.add((f.server, f.rule_id))
-    missing = [f.server for f in findings
-               if f.rule_id in FIXABLE_RULES and (f.server, f.rule_id) not in done]
+        matches = [(p, c) for p, c in containers if f.server in c]
+        if not matches and f.server not in missing:
+            missing.append(f.server)
+        for cpath, container in matches:
+            key = (cpath, f.server, f.rule_id)
+            if key in done:
+                continue
+            plan.append({"server": f.server, "rule_id": f.rule_id,
+                         "container": _container_label(cpath),
+                         "action": ("bind 0.0.0.0 -> 127.0.0.1" if f.rule_id == "BIND-ADDR"
+                                    else 'add Authorization: Bearer ${MCP_TOKEN} placeholder header')})
+            done.add(key)
     return plan, missing
+
+
+def _backup(path):
+    base = "%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+    candidate, index = base, 0
+    while True:
+        try:
+            with open(candidate, "xb") as target, open(path, "rb") as source:
+                shutil.copyfileobj(source, target)
+            return candidate
+        except FileExistsError:
+            index += 1
+            candidate = "%s-%d" % (base, index)
+
+
+def _atomic_write(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".mcp-audit-", dir=directory)
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def apply_fixes(path, findings):
     """Apply fixes to a config file. Returns (backup_path, applied_count)."""
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         data = json.load(fh)
-
     plan, _ = plan_fixes(path, findings)
     if not plan:
         return "", 0
-
-    backup_path = "%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
-    with open(backup_path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-
+    backup_path = _backup(path)
+    containers = {_container_label(p): c for p, c in _containers(data)}
     applied = 0
     for item in plan:
-        container = data.get(item["container"], {})
-        entry = container.get(item["server"])
+        entry = containers.get(item["container"], {}).get(item["server"])
         if not isinstance(entry, dict):
             continue
         if item["rule_id"] == "BIND-ADDR" and _apply_bind_fix(entry):
             applied += 1
         elif item["rule_id"] == "UNAUTH-ENDPOINT" and _apply_auth_fix(entry):
             applied += 1
-
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
+    _atomic_write(path, data)
     return backup_path, applied
 
 # -------------------------------------------------- agent-guard integration
@@ -478,9 +535,11 @@ def agent_guard_link(findings):
         if not os.path.isfile(path):
             continue
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8-sig") as fh:
                 cfg = json.load(fh)
         except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("blocked_servers", []), list):
             continue
         blocked = cfg.setdefault("blocked_servers", [])
         added = 0
@@ -489,10 +548,8 @@ def agent_guard_link(findings):
                 blocked.append(name)
                 added += 1
         if added:
-            backup = "%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
-            os.replace(path, backup)
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(cfg, fh, indent=2)
+            _backup(path)
+            _atomic_write(path, cfg)
         return True, "linked %d critical server(s) to %s: %s" % (
             added, path, ", ".join(critical))
     return False, (
