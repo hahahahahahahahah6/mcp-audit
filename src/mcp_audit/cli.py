@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 from . import __version__
@@ -19,6 +20,16 @@ from .scanners import (
 EXIT_OK = 0
 EXIT_FINDINGS = 1
 EXIT_ERROR = 2
+
+
+def _positive_timeout(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a positive finite number")
+    if not math.isfinite(result) or result <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive finite number")
+    return result
 
 
 def _parse_args(argv):
@@ -39,7 +50,7 @@ def _parse_args(argv):
     scan.add_argument("--probe", action="store_true",
                       help="send one unauthenticated GET to each http/sse "
                            "endpoint to confirm reachability")
-    scan.add_argument("--timeout", type=float, default=4.0,
+    scan.add_argument("--timeout", type=_positive_timeout, default=4.0,
                       help="probe timeout in seconds (default 4.0)")
     scan.add_argument("--link-agent-guard", action="store_true",
                       help="write critical servers into agent-guard's "
@@ -70,6 +81,8 @@ def _format_text(findings, errors, n_servers, n_configs):
     if errors:
         for e in errors:
             lines.append("error: %s" % e)
+    if not findings and n_servers == 0:
+        return "\n".join(lines)
     if not findings:
         lines.append("mcp-audit: %d server(s) in %d config(s): no findings"
                      % (n_servers, n_configs))
@@ -99,15 +112,17 @@ def cmd_scan(args):
                   "pass --config PATH to scan a specific file")
         return EXIT_ERROR
     servers, errors = _load_all(paths)
+    if not servers:
+        errors.append("no MCP servers found in loaded configs")
     findings = run_all_scans(servers, probe=args.probe, timeout=args.timeout)
-    if args.link_agent_guard and findings:
+    link_result = None
+    if args.link_agent_guard:
         linked, msg = agent_guard_link(findings)
-        if args.format == "json":
-            pass  # message folded into output below
-        else:
+        link_result = {"linked": linked, "message": msg}
+        if args.format != "json":
             print(msg)
     if args.format == "json":
-        print(json.dumps({
+        result = {
             "findings": [f.to_dict() for f in findings],
             "errors": errors,
             "summary": {
@@ -116,10 +131,13 @@ def cmd_scan(args):
                 "findings": len(findings),
                 "worst": findings[0].severity if findings else None,
             },
-        }, indent=2))
+        }
+        if link_result is not None:
+            result["agent_guard"] = link_result
+        print(json.dumps(result, indent=2))
     else:
         print(_format_text(findings, errors, len(servers), len(paths)))
-    if errors and not servers:
+    if not servers:
         return EXIT_ERROR
     return EXIT_FINDINGS if findings else EXIT_OK
 
